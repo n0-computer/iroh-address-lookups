@@ -34,6 +34,7 @@ tracing = "0.1.44"
 # Never built. These raise the minimum versions iroh's dependencies resolve to,
 # which `-Z minimal-versions` otherwise picks too low.
 [target.'cfg(false)'.dependencies]
+chrono = { version = "0.4.20", default-features = false }
 num-traits = { version = "0.2.4", default-features = false }
 postcard = { version = "1.1", default-features = false }
 

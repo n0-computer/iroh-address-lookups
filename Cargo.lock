@@ -1629,6 +1629,7 @@ dependencies = [
 name = "iroh-mainline-address-lookup"
 version = "0.6.1"
 dependencies = [
+ "chrono",
  "clap",
  "derive_more",
  "iroh",
@@ -1650,6 +1651,7 @@ dependencies = [
 name = "iroh-mdns-address-lookup"
 version = "0.6.1"
 dependencies = [
+ "chrono",
  "data-encoding",
  "derive_more",
  "futures-util",
