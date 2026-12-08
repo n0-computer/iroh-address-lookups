@@ -7,7 +7,6 @@ description = "mDNS-based address lookup for iroh"
 license = "MIT OR Apache-2.0"
 authors = ["n0 team"]
 repository = "https://github.com/n0-computer/iroh-address-lookups"
-homepage = "https://github.com/n0-computer/iroh-address-lookups"
 documentation = "https://docs.rs/iroh-mdns-address-lookup"
 keywords = ["iroh", "mdns", "swarm-discovery", "address-lookup"]
 categories = ["network-programming"]
@@ -31,6 +30,13 @@ swarm-discovery = "0.6"
 tokio = { version = "1.49", features = ["rt", "sync"] }
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing = "0.1.44"
+
+# Never built. These raise the minimum versions iroh's dependencies resolve to,
+# which `-Z minimal-versions` otherwise picks too low.
+[target.'cfg(false)'.dependencies]
+chrono = { version = "0.4.20", default-features = false }
+num-traits = { version = "0.2.4", default-features = false }
+postcard = { version = "1.1", default-features = false }
 
 [dev-dependencies]
 iroh = { version = "1.0.0" }
