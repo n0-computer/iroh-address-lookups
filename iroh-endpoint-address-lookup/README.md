@@ -3,7 +3,7 @@
 Publish and resolve signed endpoint records over one persistent iroh connection.
 The provider uses the application's main endpoint. The standalone frontend forwards
 GET/PUT requests to an existing HTTPS pkarr server: no iroh-dns-server changes are
-needed. A future Valisk backend can implement the same `Backend` trait.
+needed. Other backend adapters can implement the same `Backend` trait.
 
 ## Features
 
@@ -90,4 +90,4 @@ missing; other failures return an explicit unavailable response.
 Protocol v1 retains the signed pkarr format. Requests/responses are bounded and
 FIN-delimited; each connection carries sequential bidirectional streams. Both
 handshakes and requests have deadlines. New larger envelope formats require a new
-ALPN. Valisk is an adapter boundary here, not an implemented backend.
+ALPN.

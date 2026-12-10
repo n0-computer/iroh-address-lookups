@@ -1,8 +1,8 @@
 //! Iroh frontend and replaceable backend adapter.
 //!
 //! The HTTPS adapter uses the existing pkarr GET/PUT API. Only HTTP 404 maps to
-//! a missing record; other failures propagate as protocol errors. A future
-//! Valisk adapter can implement [`Backend`] without changing the wire protocol.
+//! a missing record; other failures propagate as protocol errors. Other
+//! backend adapters can implement [`Backend`] without changing the wire protocol.
 use std::{fmt::Debug, future::Future, io, sync::Arc, time::Duration};
 
 use iroh::{
