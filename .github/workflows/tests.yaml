@@ -23,7 +23,7 @@ env:
   RUSTFLAGS: -Dwarnings
   RUSTDOCFLAGS: -Dwarnings
   SCCACHE_CACHE_SIZE: "10G"
-  CRATES_LIST: "iroh-mainline-address-lookup,iroh-mdns-address-lookup"
+  CRATES_LIST: "iroh-mainline-address-lookup,iroh-mdns-address-lookup,iroh-endpoint-address-lookup"
   NEXTEST_VERSION: "0.9.80"
   IROH_FORCE_STAGING_RELAYS: "1"
 

@@ -5,6 +5,8 @@ Optional Address Lookup services for [iroh](https://github.com/n0-computer/iroh)
 - [`iroh-mainline-address-lookup`](./iroh-mainline-address-lookup/README.md) — pkarr-based publish/lookup over the BitTorrent Mainline DHT.
 - [`iroh-mdns-address-lookup`](./iroh-mdns-address-lookup/README.md) — mDNS-based discovery for endpoints on the local network.
 
+- [`iroh-endpoint-address-lookup`](./iroh-endpoint-address-lookup/README.md) — iroh-based publish/lookup with an optional HTTPS-backed frontend.
+
 ## License
 
 Copyright 2025 N0, INC.

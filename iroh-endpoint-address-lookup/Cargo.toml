@@ -1,0 +1,59 @@
+[package]
+name = "iroh-endpoint-address-lookup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Address publication and lookup over iroh with an HTTPS-backed frontend"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/n0-computer/iroh-address-lookups"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["client"]
+client = [
+    "dep:iroh", "dep:n0-future", "dep:n0-watcher", "dep:tokio", "dep:tracing",
+    "tokio/macros", "tokio/time",
+]
+server = [
+    "dep:iroh", "iroh/tls-ring", "dep:n0-future", "dep:tokio", "dep:tracing",
+    "tokio/rt-multi-thread", "tokio/macros", "tokio/time", "tokio/signal", "tokio/fs",
+    "dep:reqwest", "dep:clap", "dep:toml", "dep:serde", "dep:tracing-subscriber",
+]
+
+[dependencies]
+iroh-base = { version = "1.6", default-features = false, features = ["key", "relay"] }
+iroh-dns = { version = "1.6", default-features = false }
+n0-error = "1"
+iroh = { version = "1.6", default-features = false, optional = true }
+n0-future = { version = "0.3.2", optional = true }
+n0-watcher = { version = "1", optional = true }
+tokio = { version = "1.49", features = ["sync"], optional = true }
+tracing = { version = "0.1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+toml = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+
+[dev-dependencies]
+iroh = { version = "1.6", features = ["test-utils"] }
+axum = "0.8"
+tokio = { version = "1.49", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[[bin]]
+name = "iroh-lookup-server"
+path = "src/bin/server.rs"
+required-features = ["server"]
+
+[[example]]
+name = "lookup"
+required-features = ["client"]
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "iroh-endpoint-address-lookup",
   "iroh-mainline-address-lookup",
   "iroh-mdns-address-lookup",
 ]
