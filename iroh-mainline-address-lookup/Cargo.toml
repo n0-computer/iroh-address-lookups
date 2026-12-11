@@ -19,9 +19,9 @@ workspace = true
 
 [dependencies]
 derive_more = { version = "2.1", features = ["debug"] }
-iroh = { version = "1.0.0", default-features = false }
-iroh-base = { version = "1.0.0", default-features = false, features = ["key", "relay"] }
-iroh-dns = "1.0.0"
+iroh = { version = "1.7.0", default-features = false }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"] }
+iroh-dns = "1.7.0"
 n0-mainline = "0.8"
 n0-error = "1.0.0"
 n0-future = "0.3.2"
@@ -37,7 +37,7 @@ num-traits = { version = "0.2.4", default-features = false }
 postcard = { version = "1.1", default-features = false }
 
 [dev-dependencies]
-iroh = { version = "1.0.0" }
+iroh = { version = "1.7.0" }
 clap = { version = "4", features = ["derive"] }
 n0-tracing-test = "0.3"
 tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
