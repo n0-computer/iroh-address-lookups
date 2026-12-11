@@ -1,17 +1,19 @@
 //! Publish and resolve address records over authenticated iroh connections.
 //!
-//! Each connection is reused, with one request per bidirectional stream, terminated
-//! by FIN. Request 0 is followed by a 32-byte endpoint ID; request 1 is followed
-//! by a full signed pkarr packet. Responses are 0 (missing), 1 followed by a
-//! signed record, or 2 (publication accepted), each terminated by FIN.
-//! Publishers must authenticate as the record's ID. Clients verify signatures
-//! and requested identities. This version uses existing signed records; future
-//! address envelopes require a new protocol version.
+//! Each connection is reused, with one unary RPC per bidirectional stream.
+//! Requests and responses use the irpc-compatible framing in [`crate::protocol`].
+//! Any peer may forward a signed record. Clients verify signatures and requested
+//! identities. Larger future address envelopes require a new protocol version.
 
-use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
     address_lookup::{
         AddrFilter, AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData,
         EndpointInfo, Error, Item,
@@ -30,11 +32,15 @@ use tracing::warn;
 
 use crate::protocol::{ALPN, MAX_RESPONSE_SIZE, REQUEST_TIMEOUT, Request, Response};
 
+const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(2);
+
 /// Publishes and resolves through one selected frontend of a shared backend.
 ///
 /// Connection attempts race; the first successful handshake wins. Only that
 /// connection is retained and reused. Independent backends should use separate
-/// instances of this service.
+/// instances of this service. Responses taking at least two seconds retire the
+/// connection after returning the result. Home-relay changes are published over
+/// the existing connection before retiring it for the next request.
 ///
 /// All configured server IDs are excluded from lookup to prevent recursion,
 /// including when a server's supplied addresses fail. No production servers are
@@ -45,7 +51,7 @@ use crate::protocol::{ALPN, MAX_RESPONSE_SIZE, REQUEST_TIMEOUT, Request, Respons
 pub struct IrohAddressLookup {
     client: Client,
     excluded: BTreeSet<EndpointId>,
-    updates: Watchable<Option<EndpointData>>,
+    updates: Watchable<Option<Publication>>,
     filter: AddrFilter,
     _publisher: AbortOnDropHandle<()>,
 }
@@ -143,7 +149,11 @@ impl AddressLookup for IrohAddressLookup {
     fn publish(&self, data: &EndpointData) {
         // A watch channel keeps only the latest update, even during an outage.
         self.updates
-            .set(Some(data.apply_filter(&self.filter).into_owned()))
+            .set(Some(Publication {
+                data: data.apply_filter(&self.filter).into_owned(),
+                // Track relay changes even when the publication filter excludes relays.
+                home_relays: data.relay_urls().cloned().collect(),
+            }))
             .ok();
     }
 
@@ -176,10 +186,16 @@ impl AddressLookup for IrohAddressLookup {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Publication {
+    data: EndpointData,
+    home_relays: BTreeSet<RelayUrl>,
+}
+
 struct Publisher {
     client: Client,
     secret_key: SecretKey,
-    watcher: n0_watcher::Direct<Option<EndpointData>>,
+    watcher: n0_watcher::Direct<Option<Publication>>,
     ttl: u32,
     interval: Duration,
 }
@@ -187,17 +203,24 @@ struct Publisher {
 impl Publisher {
     async fn run(mut self) {
         let mut failures = 0u64;
+        let mut previous_relays = None;
         loop {
             let mut delay = self.interval;
-            if let Some(data) = self.watcher.get() {
+            if let Some(publication) = self.watcher.get() {
+                let relay_changed = previous_relays
+                    .as_ref()
+                    .is_some_and(|previous| previous != &publication.home_relays);
+                previous_relays = Some(publication.home_relays);
                 let endpoint = self.client.inner.endpoint.clone();
                 if endpoint.is_closed() {
                     break;
                 }
                 let result = async {
-                    let info = EndpointInfo::from_parts(self.secret_key.public(), data);
+                    let info = EndpointInfo::from_parts(self.secret_key.public(), publication.data);
                     let packet = info.to_pkarr_signed_packet(&self.secret_key, self.ttl)?;
-                    self.client.publish(&packet).await?;
+                    self.client
+                        .publish_with_redial(&packet, relay_changed)
+                        .await?;
                     Ok::<_, n0_error::AnyError>(())
                 };
                 let result = tokio::select! {
@@ -238,14 +261,13 @@ impl Publisher {
 /// connection. Call [`Endpoint::close`] to shut down the owning endpoint; closing
 /// it removes its lookup services and breaks the ownership cycle.
 #[derive(Debug, Clone)]
-pub struct Client {
+pub(crate) struct Client {
     inner: Arc<ClientInner>,
 }
 
 #[derive(Debug)]
 struct ClientInner {
     endpoint: Endpoint,
-    endpoint_id: EndpointId,
     servers: Vec<EndpointAddr>,
     session: tokio::sync::Mutex<Session>,
 }
@@ -269,7 +291,7 @@ impl Client {
     ///
     /// All server IDs must be excluded from any endpoint-based lookup services on
     /// this endpoint. [`IrohAddressLookup`] does this automatically.
-    pub fn new(
+    pub(crate) fn new(
         endpoint: &Endpoint,
         servers: impl IntoIterator<Item = EndpointAddr>,
     ) -> io::Result<Self> {
@@ -283,7 +305,6 @@ impl Client {
         Ok(Self {
             inner: Arc::new(ClientInner {
                 endpoint: endpoint.clone(),
-                endpoint_id: endpoint.id(),
                 servers,
                 session: tokio::sync::Mutex::new(Session::default()),
             }),
@@ -291,9 +312,9 @@ impl Client {
     }
 
     /// Resolves a record, verifying its signature and requested identity.
-    pub async fn lookup(&self, id: EndpointId) -> Result<Option<SignedPacket>> {
+    pub(crate) async fn lookup(&self, id: EndpointId) -> Result<Option<SignedPacket>> {
         let request = Request::Resolve(id).encode();
-        self.request(&request, |bytes| match Response::decode(bytes)? {
+        self.request(&request, false, |bytes| match Response::decode(bytes)? {
             Response::Missing => Ok(None),
             Response::Record(packet) if packet.public_key() == id => Ok(Some(packet)),
             Response::Unavailable => Err(io::Error::other("lookup backend unavailable").into()),
@@ -306,20 +327,17 @@ impl Client {
         .await
     }
 
-    /// Publishes a signed record belonging to this client's endpoint.
+    /// Publishes a signed record, including records signed by another endpoint.
     ///
     /// An acknowledgement means the store accepted the request; an existing newer
-    /// record is retained. The server verifies signature and connection identity.
-    pub async fn publish(&self, packet: &SignedPacket) -> Result<()> {
-        if packet.public_key() != self.inner.endpoint_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "publication must belong to the connected endpoint",
-            )
-            .into());
-        }
-        let request = Request::Publish(packet.clone()).encode();
-        self.request(&request, |bytes| {
+    /// record is retained. The server verifies the record signature.
+    pub(crate) async fn publish(&self, packet: &SignedPacket) -> Result<()> {
+        self.publish_with_redial(packet, false).await
+    }
+
+    async fn publish_with_redial(&self, packet: &SignedPacket, redial_after: bool) -> Result<()> {
+        let request = Request::Publish(packet.clone().into()).encode();
+        self.request(&request, redial_after, |bytes| {
             if !matches!(Response::decode(bytes)?, Response::Published) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -332,11 +350,17 @@ impl Client {
         .await
     }
 
-    async fn request<T>(&self, request: &[u8], decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
+    async fn request<T>(
+        &self,
+        request: &[u8],
+        redial_after: bool,
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         // Bound time queued behind another request as well as network time.
         let mut session = n0_future::time::timeout(REQUEST_TIMEOUT, self.inner.session.lock())
             .await
             .anyerr()?;
+        let mut started = None;
         let result = n0_future::time::timeout(REQUEST_TIMEOUT, async {
             if let Some(conn) = &session.connection
                 && conn.close_reason().is_some()
@@ -348,20 +372,28 @@ impl Client {
                 session.connection = Some(self.connect(session.failed).await?);
             }
             let conn = session.connection.as_ref().expect("connected");
+            // Measure the RPC itself, excluding queueing and connection setup.
+            started = Some(Instant::now());
             let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
             send.write_all(request).await.anyerr()?;
             send.finish().anyerr()?;
             let bytes = recv.read_to_end(MAX_RESPONSE_SIZE).await.anyerr()?;
+            if bytes == Response::Unavailable.encode() {
+                return Err(io::Error::other("lookup service unavailable").into());
+            }
             decode(&bytes)
         })
         .await
         .anyerr()
         .and_then(|result| result);
-        if result.is_err()
+        let slow = started.is_some_and(|started| started.elapsed() >= SLOW_REQUEST_THRESHOLD);
+        if (result.is_err() || slow || redial_after)
             && let Some(conn) = session.connection.take()
         {
-            session.failed = Some(conn.remote_id());
-            conn.close(0u32.into(), b"request failed");
+            // A relay change calls for a fresh race, without penalizing a healthy
+            // frontend. Errors and slow responses give alternatives a head start.
+            session.failed = (result.is_err() || slow).then(|| conn.remote_id());
+            conn.close(0u32.into(), b"reselect frontend");
         }
         result
     }
@@ -373,6 +405,9 @@ impl Client {
             .max_concurrent_uni_streams(0u32.into())
             .stream_receive_window((MAX_RESPONSE_SIZE as u32).into())
             .receive_window((MAX_RESPONSE_SIZE as u32).into())
+            .send_window(crate::protocol::MAX_REQUEST_SIZE as u64)
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0)
             .keep_alive_interval(Duration::from_secs(15))
             .build();
         // Give other regions a head start after a frontend fails, without making
@@ -408,7 +443,7 @@ impl Client {
     }
 }
 
-/// Looks up a record using a temporary client. For repeated requests use [`Client`].
+/// Looks up a record over a temporary connection to one frontend.
 pub async fn lookup(
     endpoint: &Endpoint,
     server: EndpointAddr,
@@ -417,7 +452,7 @@ pub async fn lookup(
     Client::new(endpoint, [server])?.lookup(id).await
 }
 
-/// Publishes a record using a temporary client. For repeated requests use [`Client`].
+/// Publishes a record over a temporary connection to one frontend.
 pub async fn publish(
     endpoint: &Endpoint,
     server: EndpointAddr,
@@ -426,289 +461,4 @@ pub async fn publish(
     Client::new(endpoint, [server])?.publish(packet).await
 }
 #[cfg(test)]
-mod tests {
-    use iroh::{SecretKey, endpoint::presets};
-
-    use super::*;
-    use crate::protocol::MAX_REQUEST_SIZE;
-
-    #[tokio::test]
-    async fn bootstrap_exclusions_and_shutdown() -> Result<()> {
-        let endpoint = Endpoint::bind(presets::Minimal).await?;
-        let first = EndpointAddr::new(SecretKey::generate().public())
-            .with_ip_addr("127.0.0.1:1".parse().unwrap());
-        let second = EndpointAddr::new(SecretKey::generate().public())
-            .with_ip_addr("127.0.0.1:2".parse().unwrap());
-        let excluded = SecretKey::generate().public();
-        let lookup = IrohAddressLookup::builder([first.clone(), second.clone()])
-            .exclude([excluded])
-            .into_address_lookup(&endpoint)?;
-        for id in [first.id, second.id, excluded] {
-            assert!(lookup.resolve(id).is_none());
-        }
-        assert!(
-            IrohAddressLookup::builder([])
-                .into_address_lookup(&endpoint)
-                .is_err()
-        );
-        assert!(
-            IrohAddressLookup::builder([EndpointAddr::new(first.id)])
-                .into_address_lookup(&endpoint)
-                .is_err()
-        );
-        endpoint.close().await;
-        drop(endpoint);
-        assert!(
-            lookup
-                .resolve(SecretKey::generate().public())
-                .unwrap()
-                .next()
-                .await
-                .unwrap()
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn explicit_close_releases_owned_provider() -> Result<()> {
-        let endpoint = Endpoint::bind(presets::Minimal).await?;
-        let server = EndpointAddr::new(SecretKey::generate().public())
-            .with_ip_addr("127.0.0.1:1".parse().unwrap());
-        let service =
-            Arc::new(IrohAddressLookup::builder([server]).into_address_lookup(&endpoint)?);
-        let weak = Arc::downgrade(&service);
-        endpoint.address_lookup()?.add(service);
-        endpoint.close().await;
-        assert!(weak.upgrade().is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn one_frontend_connection_reused_and_failed_over() -> Result<()> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        async fn frontend(
-            endpoint: Endpoint,
-            active: Arc<AtomicUsize>,
-            publications: Arc<AtomicUsize>,
-        ) {
-            let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    incoming = endpoint.accept() => {
-                        let Some(incoming) = incoming else { break };
-                        let active = active.clone();
-                        let publications = publications.clone();
-                        tasks.spawn(async move {
-                            let Ok(conn) = incoming.await else { return };
-                            active.fetch_add(1, Ordering::SeqCst);
-                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                                let Ok(request) = recv.read_to_end(MAX_REQUEST_SIZE).await else { break };
-                                let response = if request[0] == 1 {
-                                    publications.fetch_add(1, Ordering::SeqCst);
-                                    2
-                                } else { 0 };
-                                if send.write_all(&[response]).await.is_err() { break; }
-                                if send.finish().is_err() { break; }
-                            }
-                            active.fetch_sub(1, Ordering::SeqCst);
-                        });
-                    }
-                    _ = tasks.join_next(), if !tasks.is_empty() => {},
-                }
-            }
-        }
-        let first = Endpoint::builder(presets::Minimal)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await?;
-        let second = Endpoint::builder(presets::Minimal)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await?;
-        let active = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
-        let pubs = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
-        let tasks = [
-            tokio::spawn(frontend(first.clone(), active[0].clone(), pubs[0].clone())),
-            tokio::spawn(frontend(second.clone(), active[1].clone(), pubs[1].clone())),
-        ];
-        let endpoint = Endpoint::bind(presets::Minimal).await?;
-        let client = Client::new(&endpoint, [first.addr(), second.addr()])?;
-        let packet =
-            EndpointInfo::new(endpoint.id()).to_pkarr_signed_packet(endpoint.secret_key(), 60)?;
-        client.publish(&packet).await?;
-        let (selected, connection_id) = {
-            let session = client.inner.session.lock().await;
-            let conn = session.connection.as_ref().unwrap();
-            (conn.remote_id(), conn.stable_id())
-        };
-        for _ in 0..3 {
-            assert!(client.lookup(endpoint.id()).await?.is_none());
-            client.publish(&packet).await?;
-            assert_eq!(
-                client
-                    .inner
-                    .session
-                    .lock()
-                    .await
-                    .connection
-                    .as_ref()
-                    .unwrap()
-                    .stable_id(),
-                connection_id
-            );
-        }
-        let selected_index = usize::from(selected == second.id());
-        assert_eq!(pubs[selected_index].load(Ordering::SeqCst), 4);
-        assert_eq!(pubs[1 - selected_index].load(Ordering::SeqCst), 0);
-        n0_future::time::timeout(Duration::from_secs(2), async {
-            while active[0].load(Ordering::SeqCst) + active[1].load(Ordering::SeqCst) != 1 {
-                n0_future::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .anyerr()?;
-        if selected_index == 0 {
-            first.close().await;
-        } else {
-            second.close().await;
-        }
-        // A request already in flight can fail; a subsequent request reconnects.
-        n0_future::time::timeout(Duration::from_secs(5), async {
-            while client.publish(&packet).await.is_err() {
-                n0_future::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .anyerr()?;
-        assert_eq!(pubs[1 - selected_index].load(Ordering::SeqCst), 1);
-        assert_ne!(
-            client
-                .inner
-                .session
-                .lock()
-                .await
-                .connection
-                .as_ref()
-                .unwrap()
-                .remote_id(),
-            selected
-        );
-        drop(client);
-        endpoint.close().await;
-        first.close().await;
-        second.close().await;
-        for task in tasks {
-            task.await.anyerr()?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn publish_and_lookup_without_udp() -> Result<()> {
-        let (relays, relay_url, _guard) = iroh::test_utils::run_relay_server_with(false).await?;
-        let builder = || {
-            Endpoint::builder(presets::Minimal)
-                .clear_ip_transports()
-                .relay_mode(iroh::RelayMode::Custom(relays.clone()))
-                .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        };
-        let server = builder().alpns(vec![ALPN.to_vec()]).bind().await?;
-        let endpoint = builder().bind().await?;
-        assert!(server.bound_sockets().is_empty());
-        assert!(endpoint.bound_sockets().is_empty());
-        n0_future::time::timeout(Duration::from_secs(5), server.online())
-            .await
-            .anyerr()?;
-        let task = tokio::spawn({
-            let server = server.clone();
-            async move {
-                let conn = server.accept().await.unwrap().await.unwrap();
-                let mut record = None;
-                for _ in 0..2 {
-                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                    let bytes = recv.read_to_end(MAX_REQUEST_SIZE).await.unwrap();
-                    let response = match bytes[0] {
-                        1 => {
-                            let packet = SignedPacket::from_bytes(&bytes[1..]).unwrap();
-                            assert_eq!(packet.public_key(), conn.remote_id());
-                            record = Some(packet);
-                            vec![2]
-                        }
-                        0 => {
-                            let mut bytes = vec![1];
-                            bytes.extend_from_slice(record.as_ref().unwrap().as_bytes());
-                            bytes
-                        }
-                        _ => panic!("unexpected request"),
-                    };
-                    send.write_all(&response).await.unwrap();
-                    send.finish().unwrap();
-                }
-                conn.closed().await;
-            }
-        });
-        let client = Client::new(
-            &endpoint,
-            [EndpointAddr::new(server.id()).with_relay_url(relay_url)],
-        )?;
-        let packet = EndpointInfo::from(endpoint.addr())
-            .to_pkarr_signed_packet(endpoint.secret_key(), 60)?;
-        client.publish(&packet).await?;
-        assert_eq!(
-            client.lookup(endpoint.id()).await?.unwrap().as_bytes(),
-            packet.as_bytes()
-        );
-        drop(client);
-        task.await.anyerr()?;
-        endpoint.close().await;
-        server.close().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_responses() -> Result<()> {
-        let key = SecretKey::generate();
-        let packet = EndpointInfo::new(key.public()).to_pkarr_signed_packet(&key, 60)?;
-        let mut valid = vec![1];
-        valid.extend_from_slice(packet.as_bytes());
-        let mut corrupt = valid.clone();
-        corrupt[40] ^= 1;
-        for response in [
-            vec![],
-            vec![2],
-            vec![0, 0],
-            vec![1],
-            vec![1; MAX_RESPONSE_SIZE + 1],
-            corrupt,
-            valid,
-        ] {
-            let server = Endpoint::builder(presets::Minimal)
-                .alpns(vec![ALPN.to_vec()])
-                .bind()
-                .await?;
-            let client = Endpoint::bind(presets::Minimal).await?;
-            let task = tokio::spawn({
-                let server = server.clone();
-                async move {
-                    let conn = server.accept().await.unwrap().await.unwrap();
-                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                    recv.read_to_end(33).await.unwrap();
-                    let _ = send.write_all(&response).await;
-                    let _ = send.finish();
-                    conn.closed().await;
-                }
-            });
-            // Even the correctly signed response has the wrong requested identity.
-            assert!(
-                lookup(&client, server.addr(), SecretKey::generate().public())
-                    .await
-                    .is_err()
-            );
-            task.await.anyerr()?;
-            client.close().await;
-            server.close().await;
-        }
-        Ok(())
-    }
-}
+mod tests;

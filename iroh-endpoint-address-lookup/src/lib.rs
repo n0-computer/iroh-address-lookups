@@ -8,6 +8,6 @@
 mod client;
 pub mod protocol;
 #[cfg(feature = "client")]
-pub use client::{Client, IrohAddressLookup, IrohAddressLookupBuilder, lookup, publish};
+pub use client::{IrohAddressLookup, IrohAddressLookupBuilder, lookup, publish};
 #[cfg(feature = "server")]
 pub mod server;

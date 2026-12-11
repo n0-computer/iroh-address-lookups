@@ -2,9 +2,14 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::presets, endpoint_info::EndpointInfo};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    address_lookup::{AddrFilter, AddressLookup, AddressLookupBuilder},
+    endpoint::presets,
+};
 use iroh_endpoint_address_lookup as lookup;
 use n0_error::{Result, StdResultExt};
+use n0_future::StreamExt;
 use serde::Deserialize;
 
 #[derive(Parser)]
@@ -36,28 +41,30 @@ async fn main() -> Result<()> {
         .relay_mode(iroh::RelayMode::Default)
         .bind()
         .await?;
-    let client = lookup::Client::new(&endpoint, config.servers)?;
     let result: Result<()> = async {
+        let provider = lookup::IrohAddressLookup::builder(config.servers)
+            .addr_filter(AddrFilter::unfiltered())
+            .into_address_lookup(&endpoint)?;
         match args.command {
-            Command::Resolve { endpoint_id } => match client.lookup(endpoint_id).await? {
-                Some(packet) => println!("{:#?}", EndpointInfo::from_pkarr_signed_packet(&packet)?),
-                None => println!("No published record"),
-            },
-            Command::Publish => loop {
-                let packet = EndpointInfo::from(endpoint.addr())
-                    .to_pkarr_signed_packet(endpoint.secret_key(), 30)?;
-                client.publish(&packet).await?;
-                println!("Published {}", endpoint.id());
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {},
-                    signal = tokio::signal::ctrl_c() => { signal.anyerr()?; break; },
+            Command::Resolve { endpoint_id } => {
+                let item = match provider.resolve(endpoint_id) {
+                    Some(mut results) => results.next().await.transpose()?,
+                    None => None,
+                };
+                match item {
+                    Some(item) => println!("{:#?}", item.endpoint_info()),
+                    None => println!("No published record"),
                 }
-            },
+            }
+            Command::Publish => {
+                endpoint.address_lookup()?.add(provider);
+                println!("Publishing {}; press Ctrl-C to stop", endpoint.id());
+                tokio::signal::ctrl_c().await.anyerr()?;
+            }
         }
         Ok(())
     }
     .await;
-    drop(client);
     endpoint.close().await;
     result
 }

@@ -3,19 +3,24 @@
 //! The HTTPS adapter uses the existing pkarr GET/PUT API. Only HTTP 404 maps to
 //! a missing record; other failures propagate as protocol errors. Other
 //! backend adapters can implement [`Backend`] without changing the wire protocol.
+mod session_cache;
+pub use session_cache::SessionCache;
+
 use std::{fmt::Debug, future::Future, io, sync::Arc, time::Duration};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, QuicTransportConfig},
+    endpoint::{Connection, ConnectionState, QuicTransportConfig},
 };
 use iroh_dns::pkarr::SignedPacket;
 use n0_error::{Result, StdResultExt};
 use n0_future::task::AbortOnDropHandle;
 use reqwest::{Client, Url};
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet, time::Instant};
 
-use crate::protocol::{ALPN, MAX_REQUEST_SIZE, REQUEST_TIMEOUT, Request, Response};
+use crate::protocol::{
+    ALPN, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE, REQUEST_TIMEOUT, Request, Response,
+};
 
 /// The backend used by one or several regional iroh frontends.
 pub trait Backend: Debug + Send + Sync + 'static {
@@ -51,6 +56,7 @@ impl HttpsBackend {
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(16)
             .build()
             .anyerr()?;
         Ok(Self { url, client })
@@ -113,6 +119,35 @@ impl Backend for HttpsBackend {
     }
 }
 
+/// Resource limits shared by all frontend identities in a process.
+#[derive(Debug)]
+pub struct ServerLimits {
+    connections: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    requests: Semaphore,
+}
+impl ServerLimits {
+    /// Sets the deployment's connection ceiling and concurrent request budget.
+    /// Handshakes are separately capped at 256. Idle connections consume no
+    /// request permits. Share this object between frontends sharing a backend.
+    pub fn new(max_connections: usize, max_concurrent_requests: usize) -> io::Result<Self> {
+        if [max_connections, max_concurrent_requests]
+            .iter()
+            .any(|&limit| limit == 0 || limit > Semaphore::MAX_PERMITS)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid resource limit",
+            ));
+        }
+        Ok(Self {
+            connections: Arc::new(Semaphore::new(max_connections)),
+            handshakes: Arc::new(Semaphore::new(256)),
+            requests: Semaphore::new(max_concurrent_requests),
+        })
+    }
+}
+
 /// A running frontend on a dedicated iroh endpoint.
 ///
 /// Multiple instances can share one backend. Call [`Self::shutdown`] to close
@@ -131,6 +166,10 @@ impl Server {
             .max_concurrent_uni_streams(0u32.into())
             .receive_window((MAX_REQUEST_SIZE as u32).into())
             .stream_receive_window((MAX_REQUEST_SIZE as u32).into())
+            .send_window(MAX_RESPONSE_SIZE as u64)
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0)
+            .keep_alive_interval(Duration::from_secs(15))
             .build()
     }
     /// Starts a dedicated frontend. Sets its ALPN and bounds active handshakes
@@ -139,19 +178,35 @@ impl Server {
     pub fn spawn<B: Backend>(
         endpoint: Endpoint,
         backend: Arc<B>,
-        max_connections: usize,
+        limits: Arc<ServerLimits>,
     ) -> io::Result<Self> {
-        if max_connections == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "max_connections must be positive",
-            ));
-        }
+        Self::spawn_inner(endpoint, backend, limits, false)
+    }
+
+    /// Starts a frontend that also processes replayable 0-RTT requests.
+    ///
+    /// The backend must tolerate duplicate publications and prevent stale records
+    /// from replacing newer records. All regular resource limits still apply.
+    pub fn spawn_0rtt<B: Backend>(
+        endpoint: Endpoint,
+        backend: Arc<B>,
+        limits: Arc<ServerLimits>,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(endpoint, backend, limits, true)
+    }
+
+    fn spawn_inner<B: Backend>(
+        endpoint: Endpoint,
+        backend: Arc<B>,
+        limits: Arc<ServerLimits>,
+        early_data: bool,
+    ) -> io::Result<Self> {
         endpoint.set_alpns(vec![ALPN.to_vec()]);
         let task = AbortOnDropHandle::new(tokio::spawn(run(
             endpoint.clone(),
             backend,
-            max_connections,
+            limits,
+            early_data,
         )));
         Ok(Self { endpoint, task })
     }
@@ -166,18 +221,43 @@ impl Server {
         Ok(())
     }
 }
-async fn run<B: Backend>(endpoint: Endpoint, backend: Arc<B>, max_connections: usize) {
+async fn run<B: Backend>(
+    endpoint: Endpoint,
+    backend: Arc<B>,
+    limits: Arc<ServerLimits>,
+    early_data: bool,
+) {
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                if tasks.len() >= max_connections { incoming.refuse(); continue; }
+                let Ok(connection_permit) = limits.connections.clone().try_acquire_owned() else {
+                    incoming.refuse(); continue;
+                };
+                let Ok(handshake_permit) = limits.handshakes.clone().try_acquire_owned() else {
+                    incoming.refuse(); continue;
+                };
+                let limits = limits.clone();
                 let backend = backend.clone();
                 tasks.spawn(async move {
+                    let _connection_permit = connection_permit;
                     let result: Result<()> = async {
-                        let conn = tokio::time::timeout(REQUEST_TIMEOUT, incoming).await.anyerr()??;
-                        serve(conn, backend).await
+                        if early_data {
+                            let conn = incoming.accept().anyerr()?.into_0rtt();
+                            let handshake = async {
+                                tokio::time::timeout(REQUEST_TIMEOUT, conn.handshake_completed()).await.anyerr()??;
+                                drop(handshake_permit);
+                                Ok::<_, n0_error::AnyError>(())
+                            };
+                            let result = tokio::try_join!(handshake, serve(conn.clone(), backend, limits));
+                            conn.close(0u32.into(), b"connection finished");
+                            result.map(|_| ())
+                        } else {
+                            let conn = tokio::time::timeout(REQUEST_TIMEOUT, incoming).await.anyerr()??;
+                            drop(handshake_permit);
+                            serve(conn, backend, limits).await
+                        }
                     }.await;
                     if let Err(err) = result { tracing::debug!(%err, "frontend connection failed"); }
                 });
@@ -188,14 +268,31 @@ async fn run<B: Backend>(endpoint: Endpoint, backend: Arc<B>, max_connections: u
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
-async fn serve<B: Backend>(conn: Connection, backend: Arc<B>) -> Result<()> {
+async fn serve<B: Backend, S: ConnectionState>(
+    conn: Connection<S>,
+    backend: Arc<B>,
+    limits: Arc<ServerLimits>,
+) -> Result<()> {
+    let mut next_request = Instant::now();
     let result = async {
         loop {
             let Ok((mut send, mut recv)) = conn.accept_bi().await else {
                 return Ok(());
             };
             tokio::time::timeout(REQUEST_TIMEOUT, async {
-                let request = Request::decode(&recv.read_to_end(MAX_REQUEST_SIZE).await.anyerr()?)?;
+                // Backpressure each connection to ten requests per second, with no
+                // per-peer map or request queue. Read and verify only after pacing.
+                tokio::time::sleep_until(next_request).await;
+                next_request = Instant::now() + Duration::from_millis(100);
+                let bytes = recv.read_to_end(MAX_REQUEST_SIZE).await.anyerr()?;
+                let Ok(_permit) = limits.requests.try_acquire() else {
+                    send.write_all(&Response::Unavailable.encode())
+                        .await
+                        .anyerr()?;
+                    send.finish().anyerr()?;
+                    return Ok(());
+                };
+                let request = Request::decode(&bytes)?;
                 let response: Result<Response> = match request {
                     Request::Resolve(id) => {
                         backend.resolve(id).await.and_then(|packet| match packet {
@@ -208,21 +305,15 @@ async fn serve<B: Backend>(conn: Connection, backend: Arc<B>) -> Result<()> {
                             None => Ok(Response::Missing),
                         })
                     }
-                    Request::Publish(packet) => {
-                        if packet.public_key() != conn.remote_id() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "publication identity mismatch",
-                            )
-                            .into());
-                        }
-                        backend.publish(packet).await.map(|()| Response::Published)
-                    }
+                    Request::Publish(packet) => backend
+                        .publish(packet.0)
+                        .await
+                        .map(|()| Response::Published),
                 };
                 let response = match response {
                     Ok(response) => response,
                     Err(err) => {
-                        tracing::warn!(%err, "lookup backend failed");
+                        tracing::debug!(%err, "lookup backend failed");
                         Response::Unavailable
                     }
                 };
@@ -240,264 +331,4 @@ async fn serve<B: Backend>(conn: Connection, backend: Arc<B>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{
-            Mutex,
-            atomic::{AtomicU16, Ordering},
-        },
-    };
-
-    use axum::{
-        Router,
-        body::{Body, Bytes},
-        extract::{Path, State},
-        http::StatusCode,
-        response::{IntoResponse, Response as HttpResponse},
-        routing::get,
-    };
-    use iroh::{SecretKey, endpoint::presets};
-
-    use super::*;
-    #[derive(Debug, Default)]
-    struct StateInner {
-        records: Mutex<HashMap<String, Vec<u8>>>,
-        status: AtomicU16,
-    }
-    async fn get_record(
-        State(state): State<Arc<StateInner>>,
-        Path(id): Path<String>,
-    ) -> HttpResponse {
-        if let Ok(status) = StatusCode::from_u16(state.status.load(Ordering::SeqCst)) {
-            return status.into_response();
-        }
-        match state.records.lock().unwrap().get(&id).cloned() {
-            Some(bytes) => HttpResponse::new(Body::from(bytes)),
-            None => StatusCode::NOT_FOUND.into_response(),
-        }
-    }
-    async fn put_record(
-        State(state): State<Arc<StateInner>>,
-        Path(id): Path<String>,
-        bytes: Bytes,
-    ) -> HttpResponse {
-        if let Ok(status) = StatusCode::from_u16(state.status.load(Ordering::SeqCst)) {
-            return status.into_response();
-        }
-        let key = EndpointId::from_z32(&id).unwrap();
-        if SignedPacket::from_relay_payload(&key, &bytes).is_err() {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        state.records.lock().unwrap().insert(id, bytes.to_vec());
-        StatusCode::NO_CONTENT.into_response()
-    }
-    async fn backend() -> Result<(HttpsBackend, Arc<StateInner>, AbortOnDropHandle<()>)> {
-        let state = Arc::new(StateInner::default());
-        let app = Router::new()
-            .route("/pkarr/{id}", get(get_record).put(put_record))
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}/pkarr/", listener.local_addr()?)
-            .parse()
-            .anyerr()?;
-        let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        }));
-        // HTTP is only used by this local mock; the public constructor requires HTTPS.
-        let mut backend = HttpsBackend::new("https://localhost/pkarr".parse().anyerr()?)?;
-        backend.url = url;
-        Ok((backend, state, task))
-    }
-    #[tokio::test]
-    async fn https_adapter_status_and_size_limits() -> Result<()> {
-        assert!(HttpsBackend::new("http://localhost/pkarr".parse().anyerr()?).is_err());
-        let (backend, state, _guard) = backend().await?;
-        let key = SecretKey::generate();
-        assert!(backend.resolve(key.public()).await?.is_none());
-        let packet =
-            SignedPacket::from_txt_strings(&key, "_iroh", ["relay=https://relay.example"], 30)?;
-        backend.publish(packet.clone()).await?;
-        assert_eq!(
-            backend.resolve(key.public()).await?.unwrap().as_bytes(),
-            packet.as_bytes()
-        );
-        for status in [302, 401, 429, 500] {
-            state.status.store(status, Ordering::SeqCst);
-            assert!(backend.resolve(key.public()).await.is_err());
-            assert!(backend.publish(packet.clone()).await.is_err());
-        }
-        state.status.store(0, Ordering::SeqCst);
-        state
-            .records
-            .lock()
-            .unwrap()
-            .insert(key.public().to_z32(), vec![0; SignedPacket::MAX_BYTES + 1]);
-        assert!(backend.resolve(key.public()).await.is_err());
-        state
-            .records
-            .lock()
-            .unwrap()
-            .insert(key.public().to_z32(), vec![0; 100]);
-        assert!(backend.resolve(key.public()).await.is_err());
-        Ok(())
-    }
-    async fn frontend<B: Backend>(backend: Arc<B>) -> Result<Server> {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .transport_config(Server::transport_config())
-            .bind()
-            .await?;
-        Ok(Server::spawn(endpoint, backend, 16)?)
-    }
-    #[cfg(feature = "client")]
-    #[tokio::test]
-    async fn publish_resolve_refresh_and_backend_failure() -> Result<()> {
-        use iroh::{address_lookup::AddrFilter, endpoint_info::EndpointInfo};
-        let (backend, state, _guard) = backend().await?;
-        let server = frontend(Arc::new(backend)).await?;
-        let target = Endpoint::builder(presets::Minimal)
-            .alpns(vec![b"test-app".to_vec()])
-            .address_lookup(
-                crate::IrohAddressLookup::builder([server.addr()])
-                    .addr_filter(AddrFilter::unfiltered())
-                    .republish_interval(Duration::from_millis(100)),
-            )
-            .bind()
-            .await?;
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .address_lookup(crate::IrohAddressLookup::builder([server.addr()]))
-            .bind()
-            .await?;
-        let client = crate::Client::new(&endpoint, [server.addr()])?;
-        let packet = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Some(packet) = client.lookup(target.id()).await? {
-                    break Ok::<_, n0_error::AnyError>(packet);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .anyerr()??;
-        assert!(
-            state
-                .records
-                .lock()
-                .unwrap()
-                .contains_key(&target.id().to_z32())
-        );
-        target.set_user_data_for_address_lookup(Some("updated".parse()?));
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let latest = client.lookup(target.id()).await?.unwrap();
-                if latest.timestamp() > packet.timestamp()
-                    && EndpointInfo::from_pkarr_signed_packet(&latest)?
-                        .user_data()
-                        .is_some()
-                {
-                    break Ok::<_, n0_error::AnyError>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .anyerr()??;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let (outgoing, incoming) =
-                tokio::join!(endpoint.connect(target.id(), b"test-app"), async {
-                    target.accept().await.unwrap().await
-                });
-            let outgoing = outgoing?;
-            let incoming = incoming?;
-            outgoing.close(0u32.into(), b"done");
-            incoming.closed().await;
-            Ok::<_, n0_error::AnyError>(())
-        })
-        .await
-        .anyerr()??;
-        assert!(
-            client
-                .lookup(SecretKey::generate().public())
-                .await?
-                .is_none()
-        );
-        let own =
-            EndpointInfo::new(endpoint.id()).to_pkarr_signed_packet(endpoint.secret_key(), 30)?;
-        state.status.store(500, Ordering::SeqCst);
-        assert!(client.lookup(target.id()).await.is_err());
-        assert!(client.publish(&own).await.is_err());
-        state.status.store(0, Ordering::SeqCst);
-        client.publish(&own).await?;
-        assert_eq!(
-            client.lookup(endpoint.id()).await?.unwrap().as_bytes(),
-            own.as_bytes()
-        );
-        drop(client);
-        endpoint.close().await;
-        target.close().await;
-        server.shutdown().await?;
-        Ok(())
-    }
-    #[tokio::test]
-    async fn frontend_rejects_bad_publications_before_backend() -> Result<()> {
-        let (backend, state, _guard) = backend().await?;
-        let server = frontend(Arc::new(backend)).await?;
-        let endpoint = Endpoint::bind(presets::Minimal).await?;
-        let other = SecretKey::generate();
-        let packet =
-            SignedPacket::from_txt_strings(&other, "_iroh", ["relay=https://relay.example"], 30)?;
-        let foreign = Request::Publish(packet).encode();
-        let own = SignedPacket::from_txt_strings(
-            endpoint.secret_key(),
-            "_iroh",
-            ["relay=https://relay.example"],
-            30,
-        )?;
-        let mut corrupt = Request::Publish(own).encode();
-        corrupt[40] ^= 1;
-        for request in [
-            foreign,
-            corrupt,
-            vec![1],
-            vec![1; MAX_REQUEST_SIZE + 1],
-            vec![9],
-        ] {
-            let conn = endpoint.connect(server.addr(), ALPN).await?;
-            let result: Result<Vec<u8>> = tokio::time::timeout(Duration::from_secs(2), async {
-                let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
-                send.write_all(&request).await.anyerr()?;
-                send.finish().anyerr()?;
-                recv.read_to_end(crate::protocol::MAX_RESPONSE_SIZE)
-                    .await
-                    .anyerr()
-            })
-            .await
-            .anyerr()?;
-            assert!(result.is_err());
-            conn.close(0u32.into(), b"done");
-        }
-        assert!(state.records.lock().unwrap().is_empty());
-        endpoint.close().await;
-        server.shutdown().await?;
-        Ok(())
-    }
-    #[cfg(feature = "client")]
-    #[tokio::test]
-    #[ignore = "read-only production HTTPS smoke test"]
-    async fn production_resolve_via_frontend() -> Result<()> {
-        let backend = HttpsBackend::new("https://dns.iroh.link/pkarr".parse().anyerr()?)?;
-        let server = frontend(Arc::new(backend)).await?;
-        let endpoint = Endpoint::bind(presets::Minimal).await?;
-        let client = crate::Client::new(&endpoint, [server.addr()])?;
-        assert!(
-            client
-                .lookup(SecretKey::generate().public())
-                .await?
-                .is_none()
-        );
-        drop(client);
-        endpoint.close().await;
-        server.shutdown().await?;
-        Ok(())
-    }
-}
+mod tests;

@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey, endpoint::presets};
-use iroh_endpoint_address_lookup::server::{HttpsBackend, Server};
+use iroh_endpoint_address_lookup::server::{HttpsBackend, Server, ServerLimits};
 use n0_error::{Result, StdResultExt};
 use serde::Deserialize;
 
@@ -16,12 +16,13 @@ struct Args {
 #[derive(Deserialize)]
 struct Config {
     backend_url: String,
-    #[serde(default = "default_limit")]
     max_connections: usize,
+    #[serde(default = "default_request_limit")]
+    max_concurrent_requests: usize,
     endpoints: Vec<EndpointConfig>,
 }
-fn default_limit() -> usize {
-    128
+fn default_request_limit() -> usize {
+    256
 }
 #[derive(Deserialize)]
 struct EndpointConfig {
@@ -42,6 +43,10 @@ async fn main() -> Result<()> {
     if config.endpoints.is_empty() || config.max_connections == 0 {
         return Err("configure at least one endpoint and a positive connection limit".into());
     }
+    let limits = Arc::new(ServerLimits::new(
+        config.max_connections,
+        config.max_concurrent_requests,
+    )?);
     let backend = Arc::new(HttpsBackend::new(config.backend_url.parse().anyerr()?)?);
     let base = args.config.parent().unwrap_or(std::path::Path::new("."));
     let mut servers = Vec::new();
@@ -70,11 +75,7 @@ async fn main() -> Result<()> {
                 endpoint.id(),
                 endpoint.bound_sockets()
             );
-            servers.push(Server::spawn(
-                endpoint,
-                backend.clone(),
-                config.max_connections,
-            )?);
+            servers.push(Server::spawn(endpoint, backend.clone(), limits.clone())?);
         }
         tokio::signal::ctrl_c().await.anyerr()?;
         Ok(())
