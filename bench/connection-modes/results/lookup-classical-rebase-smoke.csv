@@ -1,0 +1,8 @@
+round,mode,clients,server_rss_kib,growth_kib,cpu_ms_since_previous_sample,sweep_ms,p50_us,p95_us,no_ticket_handshakes,early_accepted,early_rejected,reused
+baseline,zero-rtt,0,7760,0,0,0,0,0,0,0,0,0
+0,zero-rtt,64,17280,9520,60,220,12570,16691,64,0,0,0
+1,zero-rtt,64,18560,10800,60,220,10276,13946,0,62,2,0
+2,zero-rtt,64,20128,12368,80,218,8185,13491,0,64,0,0
+3,zero-rtt,64,21776,14016,50,218,7302,9012,0,62,2,0
+4,zero-rtt,64,22944,15184,60,217,7775,12410,0,57,7,0
+5,zero-rtt,64,23072,15312,80,228,11340,18868,0,61,3,0

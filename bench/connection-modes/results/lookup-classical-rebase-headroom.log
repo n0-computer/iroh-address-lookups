@@ -1,0 +1,9 @@
+mode=zero-rtt clients=64 rounds=6 concurrency=128 server_sessions=4096 ticket_grace_ms=200
+key_exchange=X25519
+session_store=sharded
+completed publication round 0; sampling server
+completed publication round 1; sampling server
+completed publication round 2; sampling server
+completed publication round 3; sampling server
+completed publication round 4; sampling server
+completed publication round 5; sampling server

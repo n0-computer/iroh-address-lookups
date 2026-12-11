@@ -1,0 +1,7 @@
+store,entries,operations,microseconds_per_take_and_put
+rustls,10000,1000,9.396
+sharded,10000,1000,0.255
+rustls,100000,1000,275.293
+sharded,100000,1000,0.439
+rustls,1000000,1000,4593.868
+sharded,1000000,1000,0.773

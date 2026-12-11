@@ -1,0 +1,17 @@
+mode=zero-rtt clients=10000 rounds=6 concurrency=128 server_sessions=40000 ticket_grace_ms=50
+created 1000 clients
+created 2000 clients
+created 3000 clients
+created 4000 clients
+created 5000 clients
+created 6000 clients
+created 7000 clients
+created 8000 clients
+created 9000 clients
+created 10000 clients
+completed publication round 0; sampling server
+completed publication round 1; sampling server
+completed publication round 2; sampling server
+completed publication round 3; sampling server
+completed publication round 4; sampling server
+completed publication round 5; sampling server

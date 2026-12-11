@@ -1,0 +1,27 @@
+[package]
+name = "lookup-connection-modes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "lookup-connection-modes"
+
+[workspace]
+
+[dependencies]
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }
+iroh-dns = { version = "1.7", default-features = false }
+iroh-endpoint-address-lookup = { path = "../../iroh-endpoint-address-lookup", default-features = false, features = ["server"] }
+n0-error = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+
+# Custom server session storage; keep all iroh workspace types on one source.
+[patch.crates-io]
+iroh = { git = "https://github.com/n0-computer/iroh", rev = "f86c52649ce7b478aac36ce091a5bbc78f6c7cbd" }
+iroh-base = { git = "https://github.com/n0-computer/iroh", rev = "f86c52649ce7b478aac36ce091a5bbc78f6c7cbd" }
+iroh-dns = { git = "https://github.com/n0-computer/iroh", rev = "f86c52649ce7b478aac36ce091a5bbc78f6c7cbd" }
+iroh-relay = { git = "https://github.com/n0-computer/iroh", rev = "f86c52649ce7b478aac36ce091a5bbc78f6c7cbd" }
+
+[profile.release]
+debug = false

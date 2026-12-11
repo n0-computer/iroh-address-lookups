@@ -1,0 +1,77 @@
+mode=zero-rtt clients=10000 rounds=6 concurrency=128 server_sessions=40000 ticket_grace_ms=200
+created 1000 clients
+created 2000 clients
+created 3000 clients
+created 4000 clients
+created 5000 clients
+created 6000 clients
+created 7000 clients
+created 8000 clients
+created 9000 clients
+created 10000 clients
+round 0: 1000 publications completed
+round 0: 2000 publications completed
+round 0: 3000 publications completed
+round 0: 4000 publications completed
+round 0: 5000 publications completed
+round 0: 6000 publications completed
+round 0: 7000 publications completed
+round 0: 8000 publications completed
+round 0: 9000 publications completed
+round 0: 10000 publications completed
+completed publication round 0; sampling server
+round 1: 1000 publications completed
+round 1: 2000 publications completed
+round 1: 3000 publications completed
+round 1: 4000 publications completed
+round 1: 5000 publications completed
+round 1: 6000 publications completed
+round 1: 7000 publications completed
+round 1: 8000 publications completed
+round 1: 9000 publications completed
+round 1: 10000 publications completed
+completed publication round 1; sampling server
+round 2: 1000 publications completed
+round 2: 2000 publications completed
+round 2: 3000 publications completed
+round 2: 4000 publications completed
+round 2: 5000 publications completed
+round 2: 6000 publications completed
+round 2: 7000 publications completed
+round 2: 8000 publications completed
+round 2: 9000 publications completed
+round 2: 10000 publications completed
+completed publication round 2; sampling server
+round 3: 1000 publications completed
+round 3: 2000 publications completed
+round 3: 3000 publications completed
+round 3: 4000 publications completed
+round 3: 5000 publications completed
+round 3: 6000 publications completed
+round 3: 7000 publications completed
+round 3: 8000 publications completed
+round 3: 9000 publications completed
+round 3: 10000 publications completed
+completed publication round 3; sampling server
+round 4: 1000 publications completed
+round 4: 2000 publications completed
+round 4: 3000 publications completed
+round 4: 4000 publications completed
+round 4: 5000 publications completed
+round 4: 6000 publications completed
+round 4: 7000 publications completed
+round 4: 8000 publications completed
+round 4: 9000 publications completed
+round 4: 10000 publications completed
+completed publication round 4; sampling server
+round 5: 1000 publications completed
+round 5: 2000 publications completed
+round 5: 3000 publications completed
+round 5: 4000 publications completed
+round 5: 5000 publications completed
+round 5: 6000 publications completed
+round 5: 7000 publications completed
+round 5: 8000 publications completed
+round 5: 9000 publications completed
+round 5: 10000 publications completed
+completed publication round 5; sampling server
